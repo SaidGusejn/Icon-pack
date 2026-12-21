@@ -16,22 +16,45 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.x"
+      - uses: android-actions/setup-android@v3
 
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.9
 
-      # input/icons.zip = PNG-шки + txt с маппингом (package/activity = файл.png)
+      # Проект можно держать в репозитории одним архивом IconPack.zip -
+      # он распакуется здесь. Если файлы лежат в корне - ничего не делаем.
+      - name: Unpack project
+        run: |
+          if [ -f IconPack.zip ]; then unzip -q -o IconPack.zip; fi
+          if [ -f settings.gradle ]; then
+            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
+          elif [ -f IconPack/settings.gradle ]; then
+            echo "PROJECT_DIR=IconPack" >> "$GITHUB_ENV"
+          else
+            echo "Не найден settings.gradle ни в корне, ни в IconPack/"; exit 1
+          fi
+
+      # Ищем архив с иконками (PNG + mapping.txt) и вшиваем его в пак.
+      # Порядок поиска: icons.zip в корне репозитория, input/icons.zip, потом внутри проекта.
       - name: Generate icons from zip
-        run: python3 tools/generate.py input/icons.zip
+        run: |
+          for z in icons.zip input/icons.zip "$PROJECT_DIR/input/icons.zip"; do
+            if [ -f "$z" ]; then
+              echo "Беру иконки из $z"
+              python3 "$PROJECT_DIR/tools/generate.py" "$z"
+              exit 0
+            fi
+          done
+          echo "Архив с иконками не найден - собираю с примерами из проекта"
 
       - name: Build APK
-        run: gradle assembleDebug --no-daemon
+        run: gradle -p "$PROJECT_DIR" assembleDebug --no-daemon
 
       - uses: actions/upload-artifact@v4
         with:
           name: IconPack-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            IconPack/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
