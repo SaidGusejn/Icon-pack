@@ -1,9 +1,14 @@
-name: Build Icon Pack
+name: Build icon pack
 
 on:
   push:
-    branches: [main, master]
+    paths:
+      - '*.zip'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -14,45 +19,304 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 8.9
+          gradle-version: '8.9'
 
-      # Проект можно держать в репозитории одним архивом IconPack.zip -
-      # он распакуется здесь. Если файлы лежат в корне - ничего не делаем.
-      - name: Unpack project
+      - name: Generate Android project from zip
+        env:
+          VERSION_CODE: ${{ github.run_number }}
         run: |
-          if [ -f IconPack.zip ]; then unzip -q -o IconPack.zip; fi
-          if [ -f settings.gradle ]; then
-            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
-          elif [ -f IconPack/settings.gradle ]; then
-            echo "PROJECT_DIR=IconPack" >> "$GITHUB_ENV"
-          else
-            echo "Не найден settings.gradle ни в корне, ни в IconPack/"; exit 1
-          fi
+          python3 - <<'PY'
+          import os, re, sys, glob, shutil, zipfile
+          from xml.sax.saxutils import escape, quoteattr
 
-      # Ищем архив с иконками (PNG + mapping.txt) и вшиваем его в пак.
-      # Порядок поиска: icons.zip в корне репозитория, input/icons.zip, потом внутри проекта.
-      - name: Generate icons from zip
-        run: |
-          for z in icons.zip input/icons.zip "$PROJECT_DIR/input/icons.zip"; do
-            if [ -f "$z" ]; then
-              echo "Беру иконки из $z"
-              python3 "$PROJECT_DIR/tools/generate.py" "$z"
-              exit 0
-            fi
-          done
-          echo "Архив с иконками не найден - собираю с примерами из проекта"
+          def warn(msg):
+              print('::warning::' + msg)
+
+          zips = sorted(glob.glob('*.zip'))
+          if not zips:
+              sys.exit('Нет .zip в корне репозитория. Загрузите архив с иконками.')
+          zname = zips[0]
+          print('Архив:', zname)
+
+          SRC = 'work_in'
+          shutil.rmtree(SRC, ignore_errors=True)
+          shutil.rmtree('build_project', ignore_errors=True)
+          with zipfile.ZipFile(zname) as z:
+              z.extractall(SRC)
+
+          files = {}
+          txt_path = None
+          cfg_path = None
+          for root, _, fs in os.walk(SRC):
+              for f in sorted(fs):
+                  p = os.path.join(root, f)
+                  low = f.lower()
+                  files.setdefault(low, p)
+                  if low == 'icons.txt':
+                      txt_path = p
+                  elif low == 'pack.txt':
+                      cfg_path = p
+          if not txt_path:
+              for low, p in files.items():
+                  if low.endswith('.txt') and low != 'pack.txt':
+                      txt_path = p
+                      break
+          if not txt_path:
+              sys.exit('В архиве нет icons.txt со списком иконок.')
+
+          cfg = {}
+          if cfg_path:
+              for ln in open(cfg_path, encoding='utf-8-sig'):
+                  if '=' in ln and not ln.lstrip().startswith('#'):
+                      k, v = ln.split('=', 1)
+                      cfg[k.strip().lower()] = v.strip()
+          name = cfg.get('name') or os.path.splitext(zname)[0]
+          slug = re.sub(r'[^a-z0-9]', '', name.lower()) or 'pack'
+          if slug[0].isdigit():
+              slug = 'p' + slug
+          app_id = cfg.get('id', '')
+          if not re.fullmatch(r'[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+', app_id):
+              app_id = 'com.iconpack.' + slug
+          vcode = os.environ.get('VERSION_CODE', '1')
+
+          MAIN = os.path.join('build_project', 'app', 'src', 'main')
+          DR = os.path.join(MAIN, 'res', 'drawable-nodpi')
+          os.makedirs(DR, exist_ok=True)
+
+          res_of = {}
+          taken = set()
+
+          def add_res(path):
+              if path in res_of:
+                  return res_of[path]
+              stem, ext = os.path.splitext(os.path.basename(path))
+              ext = ext.lower().lstrip('.')
+              if ext == 'jpeg':
+                  ext = 'jpg'
+              if ext not in ('png', 'webp', 'jpg'):
+                  return None
+              stem = re.sub(r'[^a-z0-9_]', '_', stem.lower())
+              if not re.match(r'[a-z]', stem):
+                  stem = 'i_' + stem
+              if stem == 'ic_launcher':
+                  stem = 'ic_launcher_item'
+              base, n = stem, 2
+              while stem in taken:
+                  stem = '%s_%d' % (base, n)
+                  n += 1
+              taken.add(stem)
+              shutil.copy(path, os.path.join(DR, stem + '.' + ext))
+              res_of[path] = stem
+              return stem
+
+          def strip_ci(c):
+              return re.sub(r'^ComponentInfo\{(.*)\}$', r'\1', c.strip())
+
+          items = []
+          seen = set()
+          cal = None
+          for ln in open(txt_path, encoding='utf-8-sig'):
+              s = ln.strip()
+              if not s:
+                  continue
+              m = re.match(r'^#?\s*calendar:\s*(.+)$', s, re.I)
+              if m:
+                  parts = [x.strip() for x in m.group(1).split('|')]
+                  if len(parts) >= 3:
+                      cal = (strip_ci(parts[0]), parts[2])
+                  continue
+              if s.startswith('#'):
+                  continue
+              parts = [x.strip() for x in s.split('|')]
+              if len(parts) < 3:
+                  warn('Пропущена строка (нужно: компонент | имя | файл): ' + s[:80])
+                  continue
+              comp = strip_ci(parts[0])
+              if '/' not in comp:
+                  warn('Нет активити (нужно пакет/активити): ' + comp)
+                  continue
+              if comp in seen:
+                  continue
+              path = files.get(os.path.basename(parts[2]).lower())
+              if not path:
+                  warn('Нет файла иконки: ' + parts[2])
+                  continue
+              r = add_res(path)
+              if not r:
+                  warn('Формат не поддерживается: ' + parts[2])
+                  continue
+              seen.add(comp)
+              items.append((comp, r))
+          if not items:
+              sys.exit('В icons.txt не найдено ни одной подходящей иконки.')
+
+          cal_prefix = None
+          if cal:
+              pref = cal[1].lower()
+              n = 0
+              for low, p in sorted(files.items()):
+                  if low.startswith(pref) and add_res(p):
+                      n += 1
+              if n:
+                  cal_prefix = re.sub(r'[^a-z0-9_]', '_', pref)
+                  print('Иконок календаря:', n)
+              else:
+                  warn('Файлы календаря с префиксом ' + cal[1] + ' не найдены')
+
+          # иконка самого приложения
+          lp = files.get('pack_icon.png')
+          if not lp:
+              lp = [p for p in res_of if p.lower().endswith('.png')][0]
+          shutil.copy(lp, os.path.join(DR, 'ic_launcher' + os.path.splitext(lp)[1].lower()))
+
+          def w(path, text):
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              with open(path, 'w', encoding='utf-8') as f:
+                  f.write(text)
+
+          af = ['<?xml version="1.0" encoding="utf-8"?>', '<resources>']
+          for comp, r in items:
+              af.append('    <item component=%s drawable=%s />' % (quoteattr('ComponentInfo{' + comp + '}'), quoteattr(r)))
+          if cal and cal_prefix:
+              af.append('    <calendar component=%s prefix=%s />' % (quoteattr('ComponentInfo{' + cal[0] + '}'), quoteattr(cal_prefix)))
+          af.append('</resources>')
+          af_text = '\n'.join(af) + '\n'
+
+          dr = ['<?xml version="1.0" encoding="utf-8"?>', '<resources>', '    <version>1</version>', '    <category title="All" />']
+          for r in sorted({r for _, r in items}):
+              dr.append('    <item drawable=%s />' % quoteattr(r))
+          dr.append('</resources>')
+          dr_text = '\n'.join(dr) + '\n'
+
+          for base in (os.path.join(MAIN, 'res', 'xml'), os.path.join(MAIN, 'assets')):
+              w(os.path.join(base, 'appfilter.xml'), af_text)
+              w(os.path.join(base, 'drawable.xml'), dr_text)
+
+          def sstr(s):
+              return escape(s).replace("'", "\\'").replace('"', '\\"').replace('@', '\\@')
+
+          info = 'Иконок: %d. Откройте настройки лаунчера и выберите этот пак иконок.' % len(items)
+          w(os.path.join(MAIN, 'res', 'values', 'strings.xml'),
+            '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+            '    <string name="app_name">' + sstr(name) + '</string>\n'
+            '    <string name="info">' + sstr(info) + '</string>\n'
+            '</resources>\n')
+
+          actions = [
+              'org.adw.launcher.THEMES',
+              'com.gau.go.launcherex.theme',
+              'com.anddoes.launcher.THEME',
+              'com.novalauncher.THEME',
+              'com.fede.launcher.THEME_ICONPACK',
+              'com.dlto.atom.launcher.THEME',
+          ]
+          act_xml = ''.join('                <action android:name="%s" />\n' % a for a in actions)
+          w(os.path.join(MAIN, 'AndroidManifest.xml'),
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n'
+            '    <application\n'
+            '        android:allowBackup="false"\n'
+            '        android:icon="@drawable/ic_launcher"\n'
+            '        android:label="@string/app_name"\n'
+            '        android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">\n'
+            '        <activity android:name=".MainActivity" android:exported="true">\n'
+            '            <intent-filter>\n'
+            '                <action android:name="android.intent.action.MAIN" />\n'
+            '                <category android:name="android.intent.category.LAUNCHER" />\n'
+            '            </intent-filter>\n'
+            '            <intent-filter>\n'
+            + act_xml +
+            '                <category android:name="android.intent.category.DEFAULT" />\n'
+            '            </intent-filter>\n'
+            '            <intent-filter>\n'
+            '                <action android:name="com.novalauncher.THEME" />\n'
+            '                <category android:name="com.novalauncher.category.CUSTOM_ICON_PICKER" />\n'
+            '            </intent-filter>\n'
+            '        </activity>\n'
+            '    </application>\n'
+            '</manifest>\n')
+
+          java = '''package @PKG@;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.widget.TextView;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  TextView t = new TextView(this);
+                  t.setText(getString(R.string.app_name) + "\\n\\n" + getString(R.string.info));
+                  t.setGravity(Gravity.CENTER);
+                  t.setTextSize(18f);
+                  int p = (int) (24 * getResources().getDisplayMetrics().density);
+                  t.setPadding(p, p, p, p);
+                  setContentView(t);
+              }
+          }
+          '''
+          java = '\n'.join(l[10:] if l.startswith(' ' * 10) else l for l in java.split('\n'))
+          w(os.path.join(MAIN, 'java', *app_id.split('.'), 'MainActivity.java'), java.replace('@PKG@', app_id))
+
+          w('build_project/settings.gradle',
+            "pluginManagement {\n    repositories {\n        google()\n        mavenCentral()\n        gradlePluginPortal()\n    }\n}\n"
+            "dependencyResolutionManagement {\n    repositories {\n        google()\n        mavenCentral()\n    }\n}\n"
+            "rootProject.name = 'IconPack'\ninclude ':app'\n")
+          w('build_project/build.gradle',
+            "plugins {\n    id 'com.android.application' version '8.5.2' apply false\n}\n")
+          w('build_project/gradle.properties', 'org.gradle.jvmargs=-Xmx2048m\nandroid.useAndroidX=false\n')
+          w('build_project/app/build.gradle',
+            "plugins {\n    id 'com.android.application'\n}\n\n"
+            "android {\n"
+            "    namespace '" + app_id + "'\n"
+            "    compileSdk 34\n"
+            "    defaultConfig {\n"
+            "        applicationId '" + app_id + "'\n"
+            "        minSdk 21\n"
+            "        targetSdk 34\n"
+            "        versionCode " + vcode + "\n"
+            "        versionName '1." + vcode + "'\n"
+            "    }\n"
+            "    compileOptions {\n"
+            "        sourceCompatibility JavaVersion.VERSION_17\n"
+            "        targetCompatibility JavaVersion.VERSION_17\n"
+            "    }\n"
+            "}\n\n"
+            "tasks.withType(JavaCompile) {\n    options.encoding = 'UTF-8'\n}\n")
+
+          apk = re.sub(r'[^A-Za-z0-9_\-]', '_', name).strip('_') or 'IconPack'
+          envf = os.environ.get('GITHUB_ENV')
+          if envf:
+              with open(envf, 'a', encoding='utf-8') as f:
+                  f.write('PACK_NAME=%s\nAPK_NAME=%s.apk\nICON_COUNT=%d\n' % (name, apk, len(items)))
+          print('Пак: %s, пакет: %s, иконок: %d' % (name, app_id, len(items)))
+          PY
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
       - name: Build APK
-        run: gradle -p "$PROJECT_DIR" assembleDebug --no-daemon
+        working-directory: build_project
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: cp build_project/app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: IconPack-apk
-          path: |
-            app/build/outputs/apk/debug/*.apk
-            IconPack/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
+          name: icon-pack-apk
+          path: ${{ env.APK_NAME }}
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" "$APK_NAME" \
+            --title "$PACK_NAME #${{ github.run_number }}" \
+            --notes "Иконок: $ICON_COUNT"
